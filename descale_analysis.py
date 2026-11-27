@@ -1,4 +1,6 @@
 import functools
+import os
+from concurrent.futures import Future
 
 from mvsfunc import ShowAverage
 from vskernels import Bicubic, Bilinear, Kernel, Lanczos
@@ -122,7 +124,28 @@ def test_descale_error(clip, descale_settings, thr=0.01, clamp=True):
     diff = core.std.PlaneStats(diff, prop='PS')
     return core.std.FrameEval(diff, functools.partial(get_calc, clip=diff, core=vs.core), prop_src=[diff])
 
-def get_descale_ranges(clip, kernels, txtfilename, ind_error_thr = 0.01, avg_error_thr = 0.006, thr = 0.01, dfttest=False):
+def _prop_future(node, n, prop):
+    """
+    Request frame n of node asynchronously and return a Future that resolves to
+    just the value of one frame property. The frame itself is dropped as soon as
+    the property has been read, so queued-up requests don't hold full frames in memory.
+    """
+    fut = Future()
+
+    def _done(src):
+        try:
+            fut.set_result(getattr(src.result().props, prop))
+        except BaseException as e:
+            fut.set_exception(e)
+
+    node.get_frame_async(n).add_done_callback(_done)
+    return fut
+
+def get_descale_ranges(clip, kernels, txtfilename, ind_error_thr = 0.01, avg_error_thr = 0.006, thr = 0.01, dfttest=False, prefetch=None):
+    """
+    prefetch: how many frames to request ahead of the one being evaluated, so that
+    all CPU threads stay busy. Defaults to the number of VapourSynth threads.
+    """
     if isinstance(kernels, dict):
         kernels = [kernels]
     clipdown = core.resize.Bicubic(clip, 854, 480, format=vs.YUV420P8)
@@ -165,7 +188,7 @@ def get_descale_ranges(clip, kernels, txtfilename, ind_error_thr = 0.01, avg_err
             kernelappend += f"_{descale_settings['width']}_{descale_settings['height']}_{round(descale_settings['src_top'], 2)}_{round(descale_settings['src_height'], 2)}_{round(descale_settings['src_left'], 2)}_{round(descale_settings['src_width'], 2)}"
         kernel_appends.append(kernelappend)
         diff = gen_descale_error(clip, kernel=descale_settings['kernel'], width=descale_settings['width'], height=descale_settings['height'], src_top=descale_settings['src_top'], src_height=descale_settings['src_height'], src_width=descale_settings['src_width'], src_left=descale_settings['src_left'], thr=thr, scale_args=descale_settings["scale_args"])
-        diff = core.std.PlaneStats(diff, prop='PS')
+        # gen_descale_error() already ran PlaneStats with prop 'PS'
         kerneldiffs.append(diff)
         frame_ranges.append([])
         defective.append(0)
@@ -179,9 +202,52 @@ def get_descale_ranges(clip, kernels, txtfilename, ind_error_thr = 0.01, avg_err
     nokernel_end = 0
     nokernel_good = False
     
+    num_frames = len(clip)
+    if prefetch is None:
+        prefetch = getattr(core, "num_threads", None) or os.cpu_count() or 4
+    prefetch = max(int(prefetch), 1)
+    scene_ahead = prefetch * 2
+
+    # Scene change flags, requested a little ahead of where we are.
+    scene_futs = []
+    cuts = []
+    def launch_scenes(upto):
+        for j in range(len(scene_futs), min(upto + 1, num_frames)):
+            scene_futs.append(_prop_future(clipdown, j, "Scenechange"))
+    def is_cut(k):
+        launch_scenes(k)
+        while len(cuts) <= k:
+            idx = len(cuts)
+            cuts.append(scene_futs[idx].result() == 1 and idx != 0)
+            scene_futs[idx] = None
+        return cuts[k]
+
+    # Per-frame error data (mask value + one diff per kernel), requested ahead.
+    pending = {}
+    def launch_frame(k):
+        pending[k] = (_prop_future(clip, k, "MaskAverage"),
+                      [_prop_future(d, k, "PSAverage") for d in kerneldiffs])
+    def schedule(n, skip):
+        launch_scenes(n + scene_ahead)
+        end = min(n + prefetch, num_frames)
+        if not skip:
+            for k in range(n, end):
+                if k not in pending:
+                    launch_frame(k)
+            return
+        # Every kernel is already defective for this scene, and that can't change until
+        # the next scene change, so the rest of this scene will be skipped. Only look
+        # ahead at frames from the next scene onwards.
+        same_scene = True
+        for k in range(n + 1, end):
+            if same_scene and is_cut(k):
+                same_scene = False
+            if not same_scene and k not in pending:
+                launch_frame(k)
+
     frames = 0
-    for n in range(len(clip)):
-        if (clipdown.get_frame(n).props.Scenechange == 1) and (n != 0):
+    for n in range(num_frames):
+        if is_cut(n):
             avg_error = []
             #calculate avg error for each kernel, applying bias as necessary
             for m in range(len(total_error)):
@@ -236,7 +302,7 @@ def get_descale_ranges(clip, kernels, txtfilename, ind_error_thr = 0.01, avg_err
                 nokernel_good = False
                 nokernel_start = n
             frames = 0
-        if (n == len(clip) - 1):
+        if (n == num_frames - 1):
             avg_error = []
             for m in range(len(total_error)):
                 bias = biases[m]
@@ -262,12 +328,17 @@ def get_descale_ranges(clip, kernels, txtfilename, ind_error_thr = 0.01, avg_err
         for m in range(len(total_error)):
             if defective[m] == 0:
                 skip = False
+        schedule(n, skip)
         if skip == True:
+            pending.pop(n, None)
             frames += 1
             continue
-        mask_value = clip.get_frame(n).props.MaskAverage
+        if n not in pending:
+            launch_frame(n)
+        mask_future, diff_futures = pending.pop(n)
+        mask_value = mask_future.result()
         for m in range(len(total_error)):
-            diff_value = kerneldiffs[m].get_frame(n).props.PSAverage
+            diff_value = diff_futures[m].result()
             if mask_value == 0:
                 diff_primary = 0
             else:
